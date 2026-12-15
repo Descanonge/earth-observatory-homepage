@@ -1,105 +1,132 @@
 
+// Check protocol, whitelist, and avoid relative urls
+function sanitizeUrl(url) {
+    const domain = "science.nasa.gov"
+    const p = new URL(url, "https://" + domain);
+    if (p.protocol !== "https:") {
+        throw new Error("URL protocol must be https (${p.href})");
+    }
+    if (!p.hostname.endsWith(domain)) {
+        throw new Error(`Only URL from ${domain} are accepted (${p.href})`);
+    }
+    return p.href;
+}
 
 function toBytes (size) {
-  var units = ["B", "KB", "MB"];
-  var [num, unit] = size.split(" ");
-  return parseFloat(num) * 1024 ** units.indexOf(unit);
+    const units = { B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3 };
+    const match = /^([\d.]+)\s*([A-Za-z]+$)/.exec(size.trim());
+    if (!match) return 0;
+    const unit = units[match[2].toUpperCase()];
+    return unit ? parseFloat(match[1]) * unit : 0;
 }
 
-// Use cache to speed things up
-browser.storage.local.get(["title", "subtitle", "url", "image_url", "max_width"])
-       .then((item) => {
-         document.getElementById("ve-img").src = item.image_url;
-         document.getElementById("ve-title").textContent = item.title;
-         document.getElementById("ve-subtitle").textContent = item.subtitle;
-         document.getElementById("ve-link").href = item.url;
-         document.getElementById("ve-img").style.maxWidth = item.max_width;
-       })
+function pickLargestImage(adoc) {
+    let best = null; // { url, size }
 
-var img = document.getElementById("ve-img");
-// avoid too much zoom on smaller images
-img.onload = function() {
-  var max_width = `${2*img.naturalWidth}px`;
-  img.style.maxWidth = max_width;
-  browser.storage.local.set({"width": max_width});
-}
+    const downloads = adoc.querySelector("div.hds-featured-file-list");
+    if (!downloads) return;
 
-$.get({
-  url: "https://science.nasa.gov/earth/earth-observatory/",
-  dataType: "html",
-  success: function(res, status) {
-    // Need a virtual document to avoid loading images
-    var ownerDocument = document.implementation.createHTMLDocument('virtual');
+    downloads.querySelectorAll("div.hds-file-list-row").forEach(row => {
+        const specsElt = row.querySelector("div.hds-file-list-filetype p");
+        const linkElt = row.querySelector("div.hds-file-list-download a");
+        // skip malformed row
+        if (!specsElt || !linkElt) return;
 
-    var item_dom = $(res, ownerDocument).find("div.hds-content-item").first();
-    var item  = {
-      title: $(item_dom).find("a.hds-content-item-heading").find("div").text().trim(),
-      url: $(item_dom).find("a").attr("href")
+        const specs = specsElt.textContent.trim();
+        const match = /([^ ]+)\s*\((.*)\)/.exec(specs);
+        // skip unexpected format
+        if (!match) return;
+
+        const [, filetype, sizeStr] = match;
+        // skip non images
+        if (!/(jpg|jpeg|png|gif)$/i.test(filetype)) return;
+
+        const size = toBytes(sizeStr);
+        const url = linkElt.getAttribute("href");
+        if (!url) return;
+
+        if (!best || size > best.size) best = {url, size};
+    })
+
+    // sometimes there is no download button, we try the first media
+    if (!best) {
+        const mediaImg = adoc.querySelector("div.hds-media img");
+        const src = mediaImg?.getAttribute("src");
+        if (src) best = { url: src, size: Infinity };
     }
-    thumbnail = $(item_dom).find("img").attr("src").split("?")[0];
 
-    // if href is already set, we keep things as they are from cache
-    if (document.getElementById("ve-link").href === item.url) {
-      return;
-    };
+    return best?.url ?? undefined;
+}
 
-    document.getElementById("ve-title").textContent = item.title;
-    document.getElementById("ve-link").href = item.url;
-    browser.storage.local.set(item);
+async function main() {
+    const cached = await browser.storage.local.get(
+        ["title", "subtitle", "article_url", "image_url", "max_width"]
+    );
+    document.getElementById("ve-img").src = cached.image_url;
+    document.getElementById("ve-img").style.maxWidth = cached.max_width;
+    document.getElementById("ve-title").textContent = cached.title;
+    document.getElementById("ve-subtitle").textContent = cached.subtitle;
+    document.getElementById("ve-link").href = sanitizeUrl(cached.article_url);
 
-    $.get({
-      url: item.url,
-      dataType: "html",
-      success: function(res, status) {
-        var subtitle = $(res, ownerDocument).find("div.excerpt").find("p").text().trim();
+    const res = await fetch("https://science.nasa.gov/earth/earth-observatory/")
+          .then(r => r.text());
+    const doc = new DOMParser().parseFromString(res, "text/html");
+    const itemDom = doc.querySelector("div.hds-content-item");
 
-        var image_url;
-        var downloads = $(res, ownerDocument).find("div.hds-featured-file-list");
-        // take the largest image using the listed size
-        var max_size = 0;
-        $(downloads).find("div.hds-file-list-row").each(function(index) {
-          var specs = $(this).find("div.hds-file-list-filetype").find("p").text().trim();
-          var [filetype, size] = /([^ ]*) \((.*)\)/.exec(specs).slice(1);
+    const url = itemDom.querySelector("a").getAttribute("href");
+    const article_url = sanitizeUrl(url);
 
-          if (!/(jpg|jpeg|png|gif)$/i.exec(filetype)) {
-            return;
-          }
+    if (article_url === cached.article_url) return;
 
-          var size = toBytes(size);
-          if (size > max_size) {
-            max_size = size;
-            image_url = $(this).find("div.hds-file-list-download").find("a").attr("href");
-          }
-        });
-        console.log(image_url);
+    const title = itemDom.querySelector("a.hds-content-item-heading div")
+                         .textContent.trim();
+    const thumbnail = itemDom.querySelector("img")
+                             .getAttribute("src")
+                             .split("?")[0];
 
-        // sometimes there is no download button, we try the first media
-        if (typeof(image_url) === "undefined") {
-          image_url = $(res, ownerDocument).find("div.hds-media").first().find("img").attr("src");
-        }
+    const article = await fetch(article_url).then(r => r.text());
+    const adoc = new DOMParser().parseFromString(article, "text/html");
 
-        // sometimes the media is a video, use the thumbnail
-        if (typeof(image_url) === "undefined") {
-          image_url = thumbnail;
-        }
+    const image_url = sanitizeUrl(pickLargestImage(adoc) ?? thumbnail);
+    const subtitle = adoc.querySelector("div.excerpt p")?.textContent.trim();
 
-        document.getElementById("ve-subtitle").textContent = subtitle;
-        document.getElementById("ve-img").src = image_url
-        browser.storage.local.set({"image_url": image_url, "subtitle": subtitle});
-      }
-    });
+    document.getElementById("ve-img").src = image_url;
+    document.getElementById("ve-title").textContent = title ?? "";
+    document.getElementById("ve-subtitle").textContent = subtitle ?? "";
+    document.getElementById("ve-link").href = article_url;
 
-  }
-});
+    await browser.storage.local.set({ image_url, title, subtitle, article_url });
+}
+
+async function mainSafe() {
+    try {
+        await main();
+    } catch (error) {
+        document.getElementById("ve-subtitle").textContent = "Something went wrong :( Check browser logs";
+        throw error;
+    }
+}
+
+mainSafe();
 
 // Zoom
+
+var img = document.getElementById("ve-img");
+
+// avoid too much zoom on smaller images
+img.onload = function() {
+  var max_width = `${3*img.naturalWidth}px`;
+  img.style.maxWidth = max_width;
+  browser.storage.local.set({"max_width": max_width});
+}
+
 var zoom_level = 100;
 var cursor = "zoom-in";
 var current_scroll = window.scrollY;
 
 function resetZoom() {
   img.style.width = "100%";
-  img.style.maxWidth = `${2*img.naturalWidth}px`;
+  img.style.maxWidth = `${3*img.naturalWidth}px`;
   window.scroll({top: current_scroll});
 }
 

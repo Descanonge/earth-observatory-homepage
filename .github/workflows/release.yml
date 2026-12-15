@@ -15,7 +15,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-tags: true
           fetch-depth: 300
@@ -23,7 +23,7 @@ jobs:
       - name: Set env
         run: echo "TAG=$(git describe --tags --abbrev=0)" >> $GITHUB_ENV
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: earth-observatory-homepage-${{ env.TAG }}
           path: |
